@@ -67,6 +67,7 @@ Put `OUT_FOLDER` in temporary space, one new folder per video.
 - The light model spaces Korean oddly and sometimes repeats or drops a syllable. Fix obvious spacing when quoting. It has misheard numbers in real Korean video with music, so never quote a figure from it alone: compare it with text in the picture or use `--accurate`.
 - Lines under `== CHECK THESE NUMBERS ==` are where two models disagreed or one wrote much less. Check them against the picture, or say the number is uncertain. Fast speech over noise can fool the accurate model too.
 - A `NOTE:` about the sound model means sound names are missing for some parts. The speech is still complete. Say so if sound was asked about.
+- A `NOTE:` that one pass failed means a slower way was used and the report is still complete, unless it says that cuts may be incomplete. Tell the user only if they ask about speed or cuts, and keep the line for a bug report.
 - Sound names are guesses with a probability. Ignore a strange one that appears once. Do not judge musical quality from them.
 - Frames are stills. Fast movement between them can be missed. Say what you could not check.
 

@@ -133,9 +133,20 @@ class Report:
 def ff(*args, check=True, **kw):
     r = subprocess.run([FFMPEG, "-hide_banner", "-nostdin", *map(str, args)], capture_output=True, **kw)
     if check and r.returncode:
-        e = r.stderr if isinstance(r.stderr, str) else r.stderr.decode("utf-8", "replace")
-        sys.exit("ffmpeg failed: " + e[-500:])
+        sys.exit("ffmpeg failed: " + why(r))
     return r
+
+
+def ffmpeg_version():
+    m = re.search(rb"ffmpeg version (\S+)", subprocess.run([FFMPEG, "-version"], capture_output=True).stdout)
+    return m[1].decode("utf-8", "replace") if m else "unknown"
+
+
+def why(r):
+    """The ffmpeg version and the lines that name the cause. The end of its output is only statistics."""
+    e = r.stderr if isinstance(r.stderr, str) else r.stderr.decode("utf-8", "replace")
+    named = [l.strip() for l in e.splitlines() if re.search(r"error|invalid|fail|nothing was|no such|cannot|could not|unable|unrecogni[sz]ed|not found|killed", l, re.I)]
+    return f"(version {ffmpeg_version()}, exit code {r.returncode}) " + (" | ".join(list(dict.fromkeys(named))[:6]) or e.strip()[-400:] or "no message")
 
 
 def clock(t):
@@ -328,7 +339,28 @@ def collect(src, times, seen, folder, res):
     return got
 
 
-def survey(cut, stream, t0, gap, hook_s, out, res):
+def survey_slowly(cut, t0, out, reason, say):
+    """Used when the single pass fails: the cuts from a plain pass, and later a jump to every frame."""
+    for name in ("frames", "hook"):
+        shutil.rmtree(out / name, ignore_errors=True)
+    r = ff(*cut, "-an", "-vf", "scale=320:-2:flags=area,select='gt(scene,0.25)',showinfo", "-f", "null", "-",
+           check=False, text=True, errors="replace")
+    say("\nNOTE: reading the picture in one pass failed, so a slower way was used. " +
+        ("Nothing is missing because of it." if not r.returncode else "Finding cuts failed too: the cuts below may be incomplete. " + why(r)) +
+        f" Cause: ffmpeg {reason}")
+    return thin([t0 + float(t) for t in re.findall(r"pts_time:\s*(-?[\d.]+)", r.stderr)]), {"frames": {}, "hook": {}}
+
+
+def thin(times):
+    """Two cuts within 0.2 s count as one."""
+    cuts = []
+    for t in times:
+        if not cuts or t - cuts[-1] > .2:
+            cuts.append(t)
+    return cuts
+
+
+def survey(cut, stream, t0, gap, hook_s, out, res, say):
     """One pass over the picture that finds the cuts and keeps the frames that may be needed.
 
     Decoding is most of the work, so everything is taken from the same pass: cuts from a small copy, one
@@ -339,14 +371,15 @@ def survey(cut, stream, t0, gap, hook_s, out, res):
             f"if(ld(2)*gte(t,ld(1)+0.078),st(2,0);st(0,ld(1)+0.08);1,if(gte(t,ld(0)+{gap}),st(0,ld(0)+{gap}*floor((t-ld(0))/{gap}));1,0)))")
     want = {"frames": keep}
     if hook_s:
-        want["hook"] = f"if(lt(t,{hook_s})*gte(t,ld(0)/2),st(0,floor(t*2)+1);1,0)"
+        # the first frame is always kept: newer ffmpeg stops with an error when an output gets no frame at all
+        want["hook"] = f"if(eq(n,0)+lt(t,{hook_s})*gte(t,ld(0)/2),st(0,floor(t*2)+1);1,0)"
     # write every kept frame once, whatever its length. ffmpeg before 5.1 has another name for this
-    v = re.search(rb"ffmpeg version n?(\d+)\.(\d+)", ff("-version").stdout)
+    v = re.match(r"n?(\d+)\.(\d+)", ffmpeg_version())
     as_is = ["-vsync", "0"] if v and (int(v[1]), int(v[2])) < (5, 1) else ["-fps_mode", "passthrough"]
     n = len(want)
     graph = [f"[{stream}]split={n + 1}[a]" + "".join(f"[b{i}]" for i in range(n)),
-             "[a]scale=320:-2:flags=area,select='gt(scene,0.25)',showinfo@cut[cuts]"]
-    outs = ["-map", "[cuts]", "-f", "null", "-"]
+             "[a]scale=320:-2:flags=area,select='gt(scene,0.25)',showinfo@cut,nullsink"]  # a video without cuts sends nothing here
+    outs = []
     for i, (name, rule) in enumerate(want.items()):
         shutil.rmtree(out / name, ignore_errors=True)
         (out / name).mkdir()
@@ -354,13 +387,12 @@ def survey(cut, stream, t0, gap, hook_s, out, res):
                      f"[p{i}]{frame_scale(res)}[f{i}];[q{i}]{SMALL}[g{i}]")
         outs += ["-map", f"[f{i}]", *as_is, "-q:v", 3, out / name / "s%05d.jpg",
                  "-map", f"[g{i}]", *as_is, "-f", "image2pipe", "-c:v", "ppm", out / name / "small.ppm"]
-    e = ff("-y", "-threads", THREADS, "-filter_complex_threads", THREADS, *cut, "-filter_complex", ";".join(graph), *outs,
-           text=True, errors="replace").stderr
+    r = ff("-y", "-threads", THREADS, "-filter_complex_threads", THREADS, *cut, "-filter_complex", ";".join(graph), *outs,
+           check=False, text=True, errors="replace")
+    if r.returncode:
+        return survey_slowly(cut, t0, out, why(r), say)
+    e = r.stderr
     at = {k: [t0 + float(t) for t in re.findall(rf"showinfo@{k} @[^\n]*pts_time:\s*(-?[\d.]+)", e)] for k in ("cut", *want)}
-    cuts = []
-    for t in at["cut"]:
-        if not cuts or t - cuts[-1] > .2:
-            cuts.append(t)
     seen = {}
     for name in want:
         small = pictures((out / name / "small.ppm").read_bytes())
@@ -368,7 +400,7 @@ def survey(cut, stream, t0, gap, hook_s, out, res):
         files = sorted((out / name).glob("s*.jpg"))
         # never guess which picture belongs to which time. Without a match, collect() jumps to each time
         seen[name] = {t: (f, p) for t, f, p in zip(at[name], files, small)} if len(at[name]) == len(files) == len(small) else {}
-    return cuts, seen
+    return thin(at["cut"]), seen
 
 
 def pick_times(cuts, t0, t1, gap, most):
@@ -398,7 +430,7 @@ def look(src, cut, stream, t0, t1, o, out, say):
         cuts, seen = [], {"frames": {}, "hook": {}}
         say("\n== CUTS ==\nnot counted: over 40 minutes. Use --from and --to for a part.")
     else:
-        cuts, seen = survey(cut, stream, t0, max(o.gap, n / o.max), hook_s, out, o.res)
+        cuts, seen = survey(cut, stream, t0, max(o.gap, n / o.max), hook_s, out, o.res, say)
         shots = np.diff([t0, *cuts, t1])
         say(f"\n== CUTS ==\n{len(cuts)} cuts, {len(cuts) / n * 60:.1f} per minute, median shot {np.median(shots):.1f} s, longest {shots.max():.1f} s")
         say("at", " ".join(clock(c) for c in cuts[:80]) + (" ..." if len(cuts) > 80 else "") if cuts else "none")
