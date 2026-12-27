@@ -45,9 +45,9 @@ Python 3.9+ with pip, and network access to `pypi.org`, `files.pythonhosted.org`
 
 ## YouTube links
 
-Start with your own videos or files you have the right to use. A YouTube link works only when YouTube allows it: YouTube often refuses cloud machines, and this skill does not try to get around that. It stops and asks for the file. YouTube's terms also restrict downloading without permission, so check that you may.
+Start with your own videos or files you have the right to use. A YouTube link works only when YouTube allows it: YouTube often refuses cloud machines, and this skill does not try to get around that. It stops and asks for the file. A connection that merely drops is tried once more. YouTube's terms also restrict downloading without permission, so check that you may.
 
-For links you also need Node.js 22+ or deno, and `*.youtube.com`, `*.googlevideo.com` and `*.ytimg.com` allowed in your network settings.
+For links you also need Node.js 22+ or deno, and `*.youtube.com`, `*.googlevideo.com` and `*.ytimg.com` allowed in your network settings. If your network uses its own certificate, set `SSL_CERT_FILE` to it; downloads then trust it as well, with checking left on.
 
 ## How well does it hear?
 
@@ -55,19 +55,23 @@ Character error against a known script, and numbers heard correctly. Measured on
 
 | Test | Light | Accurate |
 |---|---|---|
-| Korean, 40 s, 15 numbers | 4.7%, 15/15 | 0.0%, 15/15 |
-| English, 32 s, 12 numbers | 0.3%, 12/12 | 1.0%, 12/12 |
-| Korean and English mixed, 27 s, 6 numbers | 2.4%, 6/6 | 0.0%, 6/6 |
-| The same three with music underneath | 0.3 to 3.6%, 33/33 | 0.0 to 0.5%, 33/33 |
+| Korean, 40 s, 15 numbers | 5.7%, 15/15 | 0.5%, 15/15 |
+| English, 32 s, 12 numbers | 1.0%, 12/12 | 1.4%, 12/12 |
+| Korean and English mixed, 27 s, 6 numbers | 3.6%, 6/6 | 0.0%, 6/6 |
+| The same three with music underneath | 1.0 to 3.6%, 33/33 | 0.0 to 1.4%, 33/33 |
+| Korean read for 4 min without one pause, over noise, 150 numbers | 18.5%, 132/150 | 6.1%, 140/150 |
 | Real voices, Korean, 19 s | 7.9% | 0.0% |
 | Real voices, English, 30 s | 0.8% | 0.3% |
 
 **In a real Korean video with music, the light mode has misheard numbers. When numbers matter, use accurate mode and compare them with the picture.** All the number counts above come from clear synthetic voices.
 
-The first four tests use those synthetic voices, so real videos with noise, dialect or several people talking will be worse. Units and spelling that mean the same (250 mm, 250 millimeters) count as equal.
+In the four-minute test accurate mode misheard the same number ten times, and the number check listed all ten.
 
-**Tested in:** Claude Duet's cloud machine (Linux, Python 3.13), including a clean install with no ffmpeg.
-**Not tested yet:** a successful YouTube download with this version (the one try was refused by YouTube), other agents, Python 3.9 to 3.12, Windows, macOS, and languages other than Korean and English.
+The first five tests use those synthetic voices, so real videos with noise, dialect or several people talking will be worse. Units and spelling that mean the same (250 mm, 250 millimeters) count as equal.
+
+**Tested by us:** Claude Duet's cloud machine (Linux, Python 3.13), including a clean install with no ffmpeg. A YouTube link was tried twice: refused once, and downloaded and analyzed once.
+**Reported by another agent:** Muse ran an earlier version in its own cloud and reported that setup, a local file, frames, the hook table and transcription worked, and that a YouTube video downloaded without cookies or a login. It also found a crash on long narration, a certificate problem and a timeout weakness, which this version fixes. We have not run it in Muse ourselves.
+**Not tested yet:** this version in Muse, other agents, Python 3.9 to 3.12, Windows, macOS, and languages other than Korean and English.
 
 ## Limits
 

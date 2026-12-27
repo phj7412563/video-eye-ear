@@ -95,33 +95,79 @@ def clock(t):
 
 # ---------------------------------------------------------------- source
 
+def certificates(env):
+    """Make yt-dlp trust the certificate file the user's network needs. Checking stays on.
+
+    yt-dlp reads only the certifi list, so a proxy with its own certificate fails even when
+    SSL_CERT_FILE is set. This joins both lists and points yt-dlp at the result.
+    """
+    own = [env[k] for k in ("SSL_CERT_FILE", "REQUESTS_CA_BUNDLE", "CURL_CA_BUNDLE") if env.get(k) and Path(env[k]).is_file()]
+    if not own:
+        return []
+    lists = list(dict.fromkeys(own))
+    try:
+        import certifi
+        lists.append(certifi.where())
+    except ImportError:
+        pass
+    joined = P.HOME / f"certificates-{os.getpid()}.pem"
+    joined.write_bytes(b"\n".join(Path(f).read_bytes() for f in lists))
+    env["SSL_CERT_FILE"] = str(joined)
+    return ["--compat-options", "no-certifi"]
+
+
+REFUSED = re.compile(r"not a bot|sign in|HTTP Error (403|429)|too many requests", re.I)
+BROKEN_LINE = re.compile(r"timed? ?out|connection (reset|aborted)|remote end closed|incompleteread|HTTP Error 5\d\d|"
+                         r"temporary failure|bytes read, .* more expected", re.I)
+
+
+def fetch(url, want, out):
+    """Run yt-dlp. Returns the file, or stops with the reason in plain words."""
+    env = P.env()
+    trust = certificates(env)
+    cmd = [sys.executable, "-m", "yt_dlp", "--ignore-config", "--no-playlist", "--no-progress", *trust,
+           "--js-runtimes", P.js_runtime(), "--ffmpeg-location", FFMPEG, "--extractor-retries", "0",
+           "--retries", "3", "--max-filesize", "1G", *want, "-o", str(out / "download.%(ext)s"), "--", url]
+    try:
+        for attempt in (1, 2):
+            r = subprocess.run(cmd, capture_output=True, text=True, errors="replace", env=env)
+            got = [f for f in out.glob("download.*") if f.suffix not in (".part", ".ytdl")]
+            e = "\n".join(l for l in (r.stderr + r.stdout).splitlines() if "ERROR" in l) or (r.stderr + r.stdout)[-800:]
+            # a dropped line gets one more try, and it goes on from the part already saved. A refusal never does.
+            if r.returncode == 0 or attempt == 2 or REFUSED.search(e) or not BROKEN_LINE.search(e):
+                break
+    finally:
+        if trust:
+            Path(env["SSL_CERT_FILE"]).unlink(missing_ok=True)
+    if r.returncode == 0 and got:
+        return got[0]
+    for f in out.glob("download.*"):
+        f.unlink()
+    if "403" in e and re.search("proxy|tunnel", e, re.I):
+        sys.exit("NETWORK BLOCKED: allow *.youtube.com, *.googlevideo.com and *.ytimg.com in the network settings, "
+                 "or use a video file.")
+    if REFUSED.search(e):
+        sys.exit("YOUTUBE REFUSED: YouTube turned this machine away or asked it to sign in or prove it is not a bot. "
+                 "Stop here and do not retry. Ask for the video file instead.")
+    if "CERTIFICATE_VERIFY_FAILED" in e:
+        sys.exit("CERTIFICATE PROBLEM: this network uses its own certificate. Set SSL_CERT_FILE to its certificate file "
+                 "and run again. Do not turn certificate checks off.")
+    if "max-filesize" in r.stdout + r.stderr:
+        sys.exit("The video is larger than 1 GB. Try --audio or a smaller --res.")
+    if BROKEN_LINE.search(e):
+        sys.exit("CONNECTION DROPPED: the download broke off twice. Try again later, or use a video file.")
+    sys.exit("download failed: " + e[-500:])
+
+
 def youtube(url, o, out):
     """One download, no larger than needed. No cookies, no tokens, no second try after a refusal."""
-    old = [f for f in out.glob("download.*") if f.suffix != ".part"]
+    old = [f for f in out.glob("download.*") if f.suffix not in (".part", ".ytdl")]
     if old and (o.audio or (out / "download.mp4").exists()):
         return old[0]
     if not P.has("yt_dlp") or not P.js_runtime():
         sys.exit("YouTube links need: prepare.py --youtube, and Node.js 22+ or deno. A video file works without them.")
     want = ["-f", "ba[ext=m4a]/ba/b"] if o.audio else ["-S", f"res:{o.res}", "-f", "bv*+ba/b", "--merge-output-format", "mp4"]
-    r = subprocess.run([sys.executable, "-m", "yt_dlp", "--ignore-config", "--no-playlist", "--no-progress",
-                        "--js-runtimes", P.js_runtime(), "--ffmpeg-location", FFMPEG, "--extractor-retries", "0",
-                        "--retries", "3", "--max-filesize", "1G", *want, "-o", str(out / "download.%(ext)s"), "--", url],
-                       capture_output=True, text=True, env=P.env())
-    got = [f for f in out.glob("download.*") if f.suffix not in (".part", ".ytdl")]
-    if r.returncode or not got:
-        for f in out.glob("download.*"):
-            f.unlink()
-        e = r.stderr + r.stdout
-        if "not a bot" in e or "Sign in" in e:
-            sys.exit("YOUTUBE REFUSED: YouTube asked this machine to prove it is not a bot, or to sign in. "
-                     "Stop here and do not retry. Ask for the video file instead.")
-        if "403" in e and ("proxy" in e.lower() or "tunnel" in e.lower()):
-            sys.exit("NETWORK BLOCKED: allow *.youtube.com, *.googlevideo.com and *.ytimg.com in the network settings, "
-                     "or use a video file.")
-        if "max-filesize" in e:
-            sys.exit("The video is larger than 1 GB. Try --audio or a smaller --res.")
-        sys.exit("download failed: " + e[-500:])
-    return got[0]
+    return fetch(url, want, out)
 
 
 def probe(src):
@@ -272,6 +318,7 @@ class Ears:
             model=so.AudioTaggingModelConfig(ced=str(c / "model.int8.onnx"), num_threads=THREADS),
             labels=str(c / "class_labels_indices.csv"), top_k=8))
         self.sense = {}
+        self.failed = 0
         self.turbo = None
         if o.accurate:
             t = P.MODELS / "turbo"
@@ -281,9 +328,18 @@ class Ears:
                 language=self.langs[0] if len(self.langs) == 1 else "")
 
     def tags(self, x):
-        s = self.tagger.create_stream()
-        s.accept_waveform(RATE, x)
-        return self.tagger.compute(s)
+        """Sound names, or None when the sound model fails. Speech must never depend on it."""
+        try:
+            s = self.tagger.create_stream()
+            s.accept_waveform(RATE, x)
+            return self.tagger.compute(s)
+        except Exception:  # the model reports its own errors as several types
+            self.failed += 1
+            return None
+
+    def voice(self, x):
+        tags = self.tags(x)
+        return tags is None or max([t.prob for t in tags if VOICE.search(t.name)] or [0]) >= .2
 
     def run_sense(self, x, lang):
         if lang not in self.sense:
@@ -362,6 +418,22 @@ def loud_jumps(x, t0):
     return [(t0 + i / 20, float(rise[i])) for i in sorted(out)]
 
 
+def pieces(x, a, b, most=9, least=5):
+    """Cut a stretch of speech into parts of at most `most` seconds, each time at the quietest moment.
+
+    The speech detector treats its own limit as a wish: without pauses it can return minutes in one
+    piece. Then the sound model fails (it takes about 30 s) and both speech models drop sentences.
+    """
+    out, hop, w = [], RATE // 100, RATE // 10
+    while b - a > most * RATE:
+        lo, hi = a + least * RATE, min(a + most * RATE, b - RATE)
+        level = [float(np.square(x[i:i + w]).sum()) for i in range(lo, hi - w, hop)]
+        c = lo + int(np.argmin(level)) * hop + w // 2
+        out.append((a, c))
+        a = c
+    return [*out, (a, b)]
+
+
 def listen(cut, t0, o, say):
     raw = ff("-v", "error", *cut, "-vn", "-f", "s16le", "-ar", RATE, "-ac", 1, "-", check=False).stdout
     pcm = np.frombuffer(raw[:len(raw) // 2 * 2], np.int16)
@@ -379,7 +451,7 @@ def listen(cut, t0, o, say):
         part = x[i:i + 2 * RATE]
         if len(part) < RATE // 2:
             break
-        top = [t for t in ears.tags(part) if t.prob > .2][:3]
+        top = [t for t in ears.tags(part) or [] if t.prob > .2][:3]
         tags.append(", ".join(t.name for t in top))
         if {t.name for t in top} != before:
             say(f"[{clock(t0 + i / RATE)}] {db(part):4.0f} dB  " + (", ".join(f"{t.name} {t.prob:.2f}" for t in top) or "-"))
@@ -391,7 +463,7 @@ def listen(cut, t0, o, say):
     c.silero_vad.model = str(P.MODELS / "vad" / "silero_vad.onnx")
     c.silero_vad.min_silence_duration, c.silero_vad.max_speech_duration = .3, 10
     c.sample_rate = RATE
-    vad, w = so.VoiceActivityDetector(c, buffer_size_in_seconds=60), c.silero_vad.window_size
+    vad, w = so.VoiceActivityDetector(c, buffer_size_in_seconds=600), c.silero_vad.window_size
     said, doubts, end = [], [], 0
     say(f"\n== SPEECH == ({'accurate' if ears.turbo else 'light'} model)")
 
@@ -401,20 +473,26 @@ def listen(cut, t0, o, say):
             a, b = vad.front.start, vad.front.start + len(vad.front.samples)
             vad.pop()
             a, b = max(end, a - int(.3 * RATE)), min(len(x), b + int(.2 * RATE))  # first and last sounds are easily lost
-            end, part = b, x[a:b]
-            if len(part) < RATE // 4 or max([t.prob for t in ears.tags(part) if VOICE.search(t.name)] or [0]) < .2:
-                continue  # music without a voice makes speech models invent words
-            text, lang, words = ears.light(part)
-            if ears.turbo:
-                rough = text
-                text, words = ears.exact(part, words)
-                if not ears.other and numbers(rough) != numbers(text):
-                    doubts.append((t0 + a / RATE, text, rough))
-            if not re.search(r"\w", text):
-                continue
-            said.append((t0 + a / RATE, t0 + b / RATE, text))
-            timed.extend((t0 + a / RATE + t, q) for t, q in words)
-            say(f"[{clock(said[-1][0])}-{clock(said[-1][1])}] {text}")
+            end = b
+            for a, b in pieces(x, a, b):
+                hear(a, b)
+
+    def hear(a, b):
+        part = x[a:b]
+        if len(part) < RATE // 4 or not ears.voice(part):
+            return  # music without a voice makes speech models invent words
+        text, lang, words = ears.light(part)
+        if ears.turbo:
+            rough = text
+            text, words = ears.exact(part, words)
+            short = len(re.sub(r"\W", "", text)) < .6 * len(re.sub(r"\W", "", rough))  # it may have dropped a sentence
+            if not ears.other and (short or numbers(rough) != numbers(text)):
+                doubts.append((t0 + a / RATE, text, rough))
+        if not re.search(r"\w", text):
+            return
+        said.append((t0 + a / RATE, t0 + b / RATE, text))
+        timed.extend((t0 + a / RATE + t, q) for t, q in words)
+        say(f"[{clock(said[-1][0])}-{clock(said[-1][1])}] {text}")
     timed = []
     for i in range(0, len(x), w):
         block = x[i:i + w]
@@ -424,8 +502,10 @@ def listen(cut, t0, o, say):
     drain()
     if not said:
         say("no speech found")
+    if ears.failed:
+        say(f"NOTE: the sound model failed on {ears.failed} parts. Their sound names are missing, and speech was written down without checking for a voice.")
     if doubts:
-        say("\n== CHECK THESE NUMBERS == the two models heard different numbers. Compare with the picture before quoting.")
+        say("\n== CHECK THESE NUMBERS == the two models heard different numbers, or one wrote down much less. Compare with the picture before quoting.")
         for t, a, b in doubts:
             say(f"[{clock(t)}] {a}  |  other: {b}")
     return {"x": x, "tags": tags, "jumps": jumps, "words": timed, "said": said}
