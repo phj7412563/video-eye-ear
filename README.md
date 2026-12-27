@@ -41,6 +41,8 @@ The first run takes about a minute to set up. In an agent whose machine is repla
 | Disk | about 550 MB in all | about 1.6 GB in all |
 | Speed on 4 cores | 10 min 40 s of video in 76 s | 3 min of sound in 69 s |
 
+These speeds are from Claude Duet's machine. Other machines can be much slower: Muse reported 81 seconds for an 88-second video, so allow about as long as the video itself.
+
 Python 3.9+ with pip, and network access to `pypi.org`, `files.pythonhosted.org`, `github.com` and `release-assets.githubusercontent.com`. If ffmpeg is missing it is installed for you, without root.
 
 ## YouTube links
@@ -70,8 +72,8 @@ In the four-minute test accurate mode misheard the same number ten times, and th
 The first five tests use those synthetic voices, so real videos with noise, dialect or several people talking will be worse. Units and spelling that mean the same (250 mm, 250 millimeters) count as equal.
 
 **Tested by us:** Claude Duet's cloud machine (Linux, Python 3.13), including a clean install with no ffmpeg. A YouTube link was tried twice: refused once, and downloaded and analyzed once.
-**Reported by another agent:** Muse ran an earlier version in its own cloud and reported that setup, a local file, frames, the hook table and transcription worked, and that a YouTube video downloaded without cookies or a login. It also found a crash on long narration, a certificate problem and a timeout weakness, which this version fixes. We have not run it in Muse ourselves.
-**Not tested yet:** this version in Muse, other agents, Python 3.9 to 3.12, Windows, macOS, and languages other than Korean and English.
+**Reported by another agent:** Muse ran it twice in its own cloud. The first run found a crash on long narration, a certificate problem and a timeout weakness. With the fixed version it reported that a long narration was written down from start to end, and that a YouTube link was downloaded and analyzed without setting up a certificate. These are Muse's results. We have not run it in Muse ourselves.
+**Not tested yet:** agents other than these two, Python 3.9 to 3.12, Windows, macOS, and languages other than Korean and English.
 
 ## Limits
 
