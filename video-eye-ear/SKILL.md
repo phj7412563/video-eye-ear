@@ -47,9 +47,10 @@ Put `OUT_FOLDER` in temporary space, one new folder per video.
 | Exact quotes, numbers, technical terms | `--accurate` |
 | Small print or a drawing | `--res 1080 --from ... --to ...` |
 
-- `--accurate` needs `prepare.py --accurate` first (about 560 MB more, 1.1 GB on disk). It is slower: roughly 25 s per minute of speech on 4 cores, against 7 s for light. Tell the user before that download.
+- `--accurate` needs `prepare.py --accurate` first (about 560 MB more, 1.1 GB on disk). It is slower: roughly 20 to 25 s per minute of speech on 4 cores, against 3 to 5 s for light. Tell the user before that download.
 - Languages are detected. The light model knows Korean, English, Japanese, Chinese and Cantonese. For others use `--accurate --lang es`. If the wrong language appears, set `--lang ko` or `--lang ko,en`.
 - At most 40 frames are kept (`--max`). Over 40 minutes, cuts are not counted, so work in parts.
+- On 4 cores the light mode takes about a tenth of the video's length, on 1 core about a third. `== TIME ==` at the end of the report shows the cores the machine allows and the time of each step. If the user finds it slow, name the slowest step from that line. When only the words matter, `--audio` skips the picture.
 - For more than 10 minutes of video, or 5 with `--accurate`, run it in the background and read `OUT_FOLDER/report.txt`.
 - The same folder can be used again for another part of the same video. A YouTube video is then not downloaded twice.
 

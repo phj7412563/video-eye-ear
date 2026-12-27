@@ -6,12 +6,14 @@ watch.py --clean OUT_FOLDER       delete the frames and any downloaded video
 
 Run prepare.py once first. Nothing is sent to another service.
 """
-import argparse, difflib, os, re, shlex, shutil, subprocess, sys
+import argparse, difflib, math, os, re, shlex, shutil, subprocess, sys, threading, time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import prepare as P
+
+BEGAN = float(os.environ.setdefault("VIDEO_EYE_EAR_BEGAN", str(time.time())))  # kept through the restart below
 
 if P.python() and Path(sys.prefix).resolve() != (P.HOME / "venv").resolve():
     sys.exit(subprocess.run([str(P.python()), *sys.argv]).returncode)
@@ -23,7 +25,54 @@ MARK = ".video-eye-ear"      # marks folders this script made, so --clean touche
 SENSE_LANGS = ("ko", "en", "ja", "zh", "yue")
 YOUTUBE = re.compile(r"https://(www\.|m\.|music\.)?(youtube\.com/(watch\?|shorts/|live/|embed/)|youtu\.be/)", re.I)
 VOICE = re.compile(r"speech|speak|sing|conversation|rapping|whisper|vocal|a capella|narration", re.I)
-THREADS = min(4, os.cpu_count() or 1)
+
+
+def allowed_cores():
+    """Cores this process may really use. A container often sees every core of a machine but may use only one."""
+    try:
+        n = float(len(os.sched_getaffinity(0)))
+    except AttributeError:
+        n = float(os.cpu_count() or 1)
+    root = Path("/sys/fs/cgroup")
+    try:
+        mine = [l.split(":", 2) for l in Path("/proc/self/cgroup").read_text().splitlines()]
+    except OSError:
+        mine = []
+    for _, kind, path in mine:
+        if kind and "cpu" not in kind.split(","):
+            continue
+        for base in (root, root / "cpu", root / "cpu,cpuacct"):
+            here = base / path.lstrip("/")
+            for d in [here, *here.parents]:  # a limit can sit on any level above
+                try:
+                    if (d / "cpu.max").is_file():
+                        quota, period = (d / "cpu.max").read_text().split()
+                    else:
+                        quota, period = ((d / f"cpu.cfs_{k}_us").read_text().strip() for k in ("quota", "period"))
+                    if quota not in ("max", "-1"):
+                        n = min(n, int(quota) / int(period))
+                except (OSError, ValueError):
+                    pass
+                if d == base:
+                    break
+    return n
+
+
+CORES = allowed_cores()
+THREADS = max(1, min(4, math.ceil(CORES)))
+
+
+class Clock:
+    """How long each step took, so a slow machine can be understood from its report."""
+    def __init__(self):
+        self.took, self.lock = {}, threading.Lock()
+
+    def __call__(self, name, since):
+        with self.lock:
+            self.took[name] = self.took.get(name, 0) + time.time() - since
+
+
+CLOCK = Clock()
 
 
 def options():
@@ -183,7 +232,8 @@ def probe(src):
     video = [l for l in re.findall(r"Stream #.*Video:.*", e) if "attached pic" not in l]
     size = re.search(r"\b(\d{2,5})x(\d{2,5})\b", video[0]) if video else None
     fps = re.search(r"([\d.]+) fps", video[0]) if video else None
-    return dur, (int(size[1]), int(size[2])) if size else None, float(fps[1]) if fps else 0, "Audio:" in e
+    return dur, (int(size[1]), int(size[2])) if size else None, float(fps[1]) if fps else 0, "Audio:" in e, \
+        re.match(r"Stream #(\d+:\d+)", video[0])[1] if video else None
 
 
 # ---------------------------------------------------------------- eyes
@@ -204,18 +254,18 @@ def stamp(cell, text, k=3):
     cell[:w.shape[0], :w.shape[1]] = w[..., None] * 255
 
 
-def contact(files, labels, dest, cell, cols=5, rows=4):
+def contact(pics, labels, dest, cols=5, rows=4):
     """Numbered contact sheets: one picture shows many moments for few tokens."""
     made = []
-    for p in range(0, len(files), cols * rows):
-        part = files[p:p + cols * rows]
-        page = np.full((-(-len(part) // cols) * cell[1], min(cols, len(part)) * cell[0], 3), 24, np.uint8)
-        for i, f in enumerate(part):
-            raw = ff("-v", "error", "-i", f, "-vf", f"scale={cell[0]}:{cell[1]}", "-f", "rawvideo", "-pix_fmt", "rgb24", "-").stdout
-            pic = np.frombuffer(raw, np.uint8).reshape(cell[1], cell[0], 3).copy()
+    high, wide = pics[0].shape[:2]
+    for p in range(0, len(pics), cols * rows):
+        part = pics[p:p + cols * rows]
+        page = np.full((-(-len(part) // cols) * high, min(cols, len(part)) * wide, 3), 24, np.uint8)
+        for i, pic in enumerate(part):
+            pic = pic.copy()
             stamp(pic, labels[p + i])
-            y, x = i // cols * cell[1], i % cols * cell[0]
-            page[y:y + cell[1], x:x + cell[0]] = pic
+            y, x = i // cols * high, i % cols * wide
+            page[y:y + high, x:x + wide] = pic
         name = f"{dest}{len(made) + 1:02d}.jpg"
         ff("-v", "error", "-y", "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", f"{page.shape[1]}x{page.shape[0]}",
            "-i", "-", "-q:v", "4", name, input=page.tobytes())
@@ -223,40 +273,102 @@ def contact(files, labels, dest, cell, cols=5, rows=4):
     return made
 
 
+def frame_scale(res):
+    return f"scale='if(gt(iw,ih),-2,min(iw,{res}))':'if(gt(iw,ih),min(ih,{res}),-2)'"
+
+
+SMALL = "scale='if(gt(iw,ih),300,-2)':'if(gt(iw,ih),-2,300)'"
+
+
+def pictures(data):
+    """Pictures from a run of PPM files."""
+    out, at = [], 0
+    while m := re.compile(rb"P6\s+(\d+)\s+(\d+)\s+255\s").match(data, at):
+        w, h, at = int(m[1]), int(m[2]), m.end()
+        out.append(np.frombuffer(data, np.uint8, w * h * 3, at).reshape(h, w, 3))
+        at += w * h * 3
+    return out
+
+
 def grab(src, times, folder, res):
-    shutil.rmtree(folder, ignore_errors=True)
-    folder.mkdir()
-    scale = f"scale='if(gt(iw,ih),-2,min(iw,{res}))':'if(gt(iw,ih),min(ih,{res}),-2)'"
+    """Single frames by jumping to each time. Slow when there are many: every jump decodes from the last key frame."""
+    folder.mkdir(exist_ok=True)
 
-    def one(k):
-        f = folder / f"{k + 1:03d}.jpg"
+    def one(t):
+        f = folder / f"at{t:.3f}.jpg"
         for back in (0, .2, .6):  # the very last moment may have no picture
-            ff("-v", "error", "-y", "-ss", max(0, times[k] - back), "-i", src, "-frames:v", 1, "-vf", scale, "-q:v", 3, f, check=False)
+            ff("-v", "error", "-y", "-ss", max(0, t - back), "-i", src, "-frames:v", 1, "-vf", frame_scale(res), "-q:v", 3, f, check=False)
             if f.exists() and f.stat().st_size:
-                return f
+                return f, pictures(ff("-v", "error", "-i", f, "-vf", SMALL, "-f", "image2pipe", "-c:v", "ppm", "-").stdout)[0]
     with ThreadPoolExecutor(THREADS) as pool:
-        got = list(pool.map(one, range(len(times))))
-    return [(t, f) for t, f in zip(times, got) if f]
+        return list(pool.map(one, times))
 
 
-def picture_shape(f):
-    m = re.search(r"Video:.*?\b(\d{2,5})x(\d{2,5})\b", ff("-i", f, check=False, text=True, errors="replace").stderr)
-    return int(m[1]), int(m[2])
+def collect(src, times, seen, folder, res):
+    """The frame for each time: from the pass over the video if it was kept there, else by a jump."""
+    found = []
+    for t in times:
+        near = min((k for k in seen if -.002 <= k - t < .15), default=None)
+        found.append(seen[near] if near is not None else None)
+    lost = [i for i, f in enumerate(found) if f is None]
+    for i, f in zip(lost, grab(src, [times[i] for i in lost], folder, res) if lost else []):
+        found[i] = f
+    got, first = [], {}
+    for k, (t, f) in enumerate(zip(times, found)):
+        if f:
+            name = folder / f"{k + 1:03d}.jpg"
+            if f[0] in first:
+                shutil.copy(first[f[0]], name)
+            else:
+                f[0].rename(name)
+                first[f[0]] = name
+            got.append((t, name, f[1]))
+    for f in [*folder.glob("s*.jpg"), *folder.glob("at*.jpg")]:
+        f.unlink()
+    return got
 
 
-def cell_for(f, long_side):
-    w, h = picture_shape(f)
-    k = long_side / max(w, h)
-    return max(2, round(w * k / 2) * 2), max(2, round(h * k / 2) * 2)
+def survey(cut, stream, t0, gap, hook_s, out, res):
+    """One pass over the picture that finds the cuts and keeps the frames that may be needed.
 
-
-def find_cuts(cut, t0):
-    e = ff(*cut, "-an", "-vf", "scale=320:-2,select='gt(scene,0.25)',showinfo", "-f", "null", "-", text=True, errors="replace").stderr
+    Decoding is most of the work, so everything is taken from the same pass: cuts from a small copy, one
+    frame after each cut and one every `gap` seconds, and one every half second for the hook.
+    """
+    # registers: 0 time of the last frame kept, 1 time of the last cut, 2 a cut waits for its frame
+    keep = (f"if(eq(n,0),st(0,0);st(1,-1);1,if(gt(scene,0.25)*gt(t-ld(1),0.2),st(1,t);st(2,1));"
+            f"if(ld(2)*gte(t,ld(1)+0.078),st(2,0);st(0,ld(1)+0.08);1,if(gte(t,ld(0)+{gap}),st(0,ld(0)+{gap}*floor((t-ld(0))/{gap}));1,0)))")
+    want = {"frames": keep}
+    if hook_s:
+        want["hook"] = f"if(lt(t,{hook_s})*gte(t,ld(0)/2),st(0,floor(t*2)+1);1,0)"
+    # write every kept frame once, whatever its length. ffmpeg before 5.1 has another name for this
+    v = re.search(rb"ffmpeg version n?(\d+)\.(\d+)", ff("-version").stdout)
+    as_is = ["-vsync", "0"] if v and (int(v[1]), int(v[2])) < (5, 1) else ["-fps_mode", "passthrough"]
+    n = len(want)
+    graph = [f"[{stream}]split={n + 1}[a]" + "".join(f"[b{i}]" for i in range(n)),
+             "[a]scale=320:-2:flags=area,select='gt(scene,0.25)',showinfo@cut[cuts]"]
+    outs = ["-map", "[cuts]", "-f", "null", "-"]
+    for i, (name, rule) in enumerate(want.items()):
+        shutil.rmtree(out / name, ignore_errors=True)
+        (out / name).mkdir()
+        graph.append(f"[b{i}]select='{rule}',showinfo@{name},split[p{i}][q{i}];"
+                     f"[p{i}]{frame_scale(res)}[f{i}];[q{i}]{SMALL}[g{i}]")
+        outs += ["-map", f"[f{i}]", *as_is, "-q:v", 3, out / name / "s%05d.jpg",
+                 "-map", f"[g{i}]", *as_is, "-f", "image2pipe", "-c:v", "ppm", out / name / "small.ppm"]
+    e = ff("-y", "-threads", THREADS, "-filter_complex_threads", THREADS, *cut, "-filter_complex", ";".join(graph), *outs,
+           text=True, errors="replace").stderr
+    at = {k: [t0 + float(t) for t in re.findall(rf"showinfo@{k} @[^\n]*pts_time:\s*(-?[\d.]+)", e)] for k in ("cut", *want)}
     cuts = []
-    for t in map(float, re.findall(r"pts_time:([\d.]+)", e)):
-        if not cuts or t0 + t - cuts[-1] > .2:
-            cuts.append(t0 + t)
-    return cuts
+    for t in at["cut"]:
+        if not cuts or t - cuts[-1] > .2:
+            cuts.append(t)
+    seen = {}
+    for name in want:
+        small = pictures((out / name / "small.ppm").read_bytes())
+        (out / name / "small.ppm").unlink()
+        files = sorted((out / name).glob("s*.jpg"))
+        # never guess which picture belongs to which time. Without a match, collect() jumps to each time
+        seen[name] = {t: (f, p) for t, f, p in zip(at[name], files, small)} if len(at[name]) == len(files) == len(small) else {}
+    return cuts, seen
 
 
 def pick_times(cuts, t0, t1, gap, most):
@@ -278,29 +390,36 @@ def pick_times(cuts, t0, t1, gap, most):
     return times, dropped
 
 
-def look(src, cut, t0, t1, o, out, say):
-    n = t1 - t0
+def look(src, cut, stream, t0, t1, o, out, say):
+    """Returns the cuts and the hook pictures."""
+    n, began = t1 - t0, time.time()
+    hook_s = min(o.hook, n, 30)
     if n > 2400:
-        cuts = []
+        cuts, seen = [], {"frames": {}, "hook": {}}
         say("\n== CUTS ==\nnot counted: over 40 minutes. Use --from and --to for a part.")
     else:
-        cuts = find_cuts(cut, t0)
+        cuts, seen = survey(cut, stream, t0, max(o.gap, n / o.max), hook_s, out, o.res)
         shots = np.diff([t0, *cuts, t1])
         say(f"\n== CUTS ==\n{len(cuts)} cuts, {len(cuts) / n * 60:.1f} per minute, median shot {np.median(shots):.1f} s, longest {shots.max():.1f} s")
         say("at", " ".join(clock(c) for c in cuts[:80]) + (" ..." if len(cuts) > 80 else "") if cuts else "none")
+    CLOCK("reading the picture", began)
+    began = time.time()
     times, dropped = pick_times(cuts, t0, t1, o.gap, o.max)
-    got = grab(src, times, out / "frames", o.res)
-    if not got:
-        say("no frame could be read")
-        return cuts
-    for f in out.glob("sheet*.jpg"):
+    got = collect(src, times, seen["frames"], out / "frames", o.res)
+    first = collect(src, [t0 + i / 2 for i in range(math.ceil(hook_s * 2 - 1e-6))], seen["hook"], out / "hook", o.res) if hook_s else []
+    for f in [*out.glob("sheet*.jpg"), *out.glob("hook*.jpg")]:
         f.unlink()
-    sheets = contact([f for _, f in got], [f"#{int(f.stem)} {clock(t)}" for t, f in got], out / "sheet", cell_for(got[0][1], 300))
-    say(f"\n== FRAMES ==\n{len(got)} frames in frames/, overview in {', '.join(sheets)}. Each cell shows #number and time.")
-    say(" ".join(f"#{int(f.stem)}={clock(t)}" for t, f in got))
-    if dropped:
-        say(f"{dropped} more moments were left out by --max {o.max}. Look closer with --from and --to.")
-    return cuts
+    if got:
+        sheets = contact([p for _, _, p in got], [f"#{int(f.stem)} {clock(t)}" for t, f, _ in got], out / "sheet")
+        say(f"\n== FRAMES ==\n{len(got)} frames in frames/, overview in {', '.join(sheets)}. Each cell shows #number and time.")
+        say(" ".join(f"#{int(f.stem)}={clock(t)}" for t, f, _ in got))
+        if dropped:
+            say(f"{dropped} more moments were left out by --max {o.max}. Look closer with --from and --to.")
+    else:
+        say("no frame could be read")
+    names = contact([p for _, _, p in first], [f"#{int(f.stem)} {clock(t)}" for t, f, _ in first], out / "hook") if first else []
+    CLOCK("frames and overviews", began)
+    return cuts, names
 
 
 # ---------------------------------------------------------------- ears
@@ -315,10 +434,11 @@ class Ears:
         self.other = [l for l in self.langs if l not in SENSE_LANGS]
         c = P.MODELS / "ced"
         self.tagger = so.AudioTagging(so.AudioTaggingConfig(
-            model=so.AudioTaggingModelConfig(ced=str(c / "model.int8.onnx"), num_threads=THREADS),
+            model=so.AudioTaggingModelConfig(ced=str(c / "model.int8.onnx"), num_threads=1),
             labels=str(c / "class_labels_indices.csv"), top_k=8))
         self.sense = {}
         self.failed = 0
+        self.lock = threading.Lock()
         self.turbo = None
         if o.accurate:
             t = P.MODELS / "turbo"
@@ -334,7 +454,8 @@ class Ears:
             s.accept_waveform(RATE, x)
             return self.tagger.compute(s)
         except Exception:  # the model reports its own errors as several types
-            self.failed += 1
+            with self.lock:
+                self.failed += 1
             return None
 
     def voice(self, x):
@@ -342,10 +463,11 @@ class Ears:
         return tags is None or max([t.prob for t in tags if VOICE.search(t.name)] or [0]) >= .2
 
     def run_sense(self, x, lang):
-        if lang not in self.sense:
-            m = P.MODELS / "sense"
-            self.sense[lang] = so.OfflineRecognizer.from_sense_voice(
-                model=str(m / "model.int8.onnx"), tokens=str(m / "tokens.txt"), num_threads=THREADS, use_itn=True, language=lang)
+        with self.lock:
+            if lang not in self.sense:
+                m = P.MODELS / "sense"
+                self.sense[lang] = so.OfflineRecognizer.from_sense_voice(
+                    model=str(m / "model.int8.onnx"), tokens=str(m / "tokens.txt"), num_threads=1, use_itn=True, language=lang)
         s = self.sense[lang].create_stream()
         s.accept_waveform(RATE, x)
         self.sense[lang].decode_stream(s)
@@ -434,38 +556,14 @@ def pieces(x, a, b, most=9, least=5):
     return [*out, (a, b)]
 
 
-def listen(cut, t0, o, say):
-    raw = ff("-v", "error", *cut, "-vn", "-f", "s16le", "-ar", RATE, "-ac", 1, "-", check=False).stdout
-    pcm = np.frombuffer(raw[:len(raw) // 2 * 2], np.int16)
-    if len(pcm) < RATE // 2 or np.abs(pcm[::7].astype(np.int32)).max() < 30:
-        say("\n== SOUND ==\nno sound in this part")
-        return None
-    x = pcm.astype(np.float32) / 32768
-    ears = Ears(o)
-    e = ff(*cut, "-vn", "-af", "ebur128", "-f", "null", "-", check=False, text=True, errors="replace").stderr
-    lufs, lra = re.findall(r"I:\s+(-?[\d.]+) LUFS", e), re.findall(r"LRA:\s+([\d.]+) LU", e)
-    say(f"\n== SOUND ==\nloudness {lufs[-1] if lufs else '?'} LUFS, range {lra[-1] if lra else '?'} LU")
-    tags, before = [], None
-    say("heard (guesses with probability, a line when it changes):")
-    for i in range(0, len(x), 2 * RATE):
-        part = x[i:i + 2 * RATE]
-        if len(part) < RATE // 2:
-            break
-        top = [t for t in ears.tags(part) or [] if t.prob > .2][:3]
-        tags.append(", ".join(t.name for t in top))
-        if {t.name for t in top} != before:
-            say(f"[{clock(t0 + i / RATE)}] {db(part):4.0f} dB  " + (", ".join(f"{t.name} {t.prob:.2f}" for t in top) or "-"))
-        before = {t.name for t in top}
-    jumps = loud_jumps(x, t0)
-    say("sudden louder moments:", " ".join(f"{clock(t)}(+{r:.0f}dB)" for t, r in jumps) or "none")
-
+def speech_parts(x):
+    """Where the speech is, as (first, last) sample pairs of at most 9 seconds."""
     c = so.VadModelConfig()
     c.silero_vad.model = str(P.MODELS / "vad" / "silero_vad.onnx")
     c.silero_vad.min_silence_duration, c.silero_vad.max_speech_duration = .3, 10
     c.sample_rate = RATE
     vad, w = so.VoiceActivityDetector(c, buffer_size_in_seconds=600), c.silero_vad.window_size
-    said, doubts, end = [], [], 0
-    say(f"\n== SPEECH == ({'accurate' if ears.turbo else 'light'} model)")
+    out, end = [], 0
 
     def drain():
         nonlocal end
@@ -474,32 +572,73 @@ def listen(cut, t0, o, say):
             vad.pop()
             a, b = max(end, a - int(.3 * RATE)), min(len(x), b + int(.2 * RATE))  # first and last sounds are easily lost
             end = b
-            for a, b in pieces(x, a, b):
-                hear(a, b)
+            out.extend((a, b) for a, b in pieces(x, a, b) if b - a >= RATE // 4)
 
-    def hear(a, b):
-        part = x[a:b]
-        if len(part) < RATE // 4 or not ears.voice(part):
-            return  # music without a voice makes speech models invent words
-        text, lang, words = ears.light(part)
-        if ears.turbo:
-            rough = text
-            text, words = ears.exact(part, words)
-            short = len(re.sub(r"\W", "", text)) < .6 * len(re.sub(r"\W", "", rough))  # it may have dropped a sentence
-            if not ears.other and (short or numbers(rough) != numbers(text)):
-                doubts.append((t0 + a / RATE, text, rough))
-        if not re.search(r"\w", text):
-            return
-        said.append((t0 + a / RATE, t0 + b / RATE, text))
-        timed.extend((t0 + a / RATE + t, q) for t, q in words)
-        say(f"[{clock(said[-1][0])}-{clock(said[-1][1])}] {text}")
-    timed = []
     for i in range(0, len(x), w):
         block = x[i:i + w]
         vad.accept_waveform(block if len(block) == w else np.pad(block, (0, w - len(block))))
         drain()
     vad.flush()
     drain()
+    return out
+
+
+def listen(cut, t0, o, say):
+    began = time.time()
+    # one pass gives the samples for the models and, on the side, the loudness
+    r = ff("-threads", THREADS, *cut, "-vn", "-f", "s16le", "-ar", RATE, "-ac", 1, "-", "-vn", "-af", "ebur128", "-f", "null", "-", check=False)
+    raw, e = r.stdout, r.stderr.decode("utf-8", "replace")
+    CLOCK("reading the sound", began)
+    pcm = np.frombuffer(raw[:len(raw) // 2 * 2], np.int16)
+    if len(pcm) < RATE // 2 or np.abs(pcm[::7].astype(np.int32)).max() < 30:
+        say("\n== SOUND ==\nno sound in this part")
+        return None
+    x = pcm.astype(np.float32) / 32768
+    began = time.time()
+    ears = Ears(o)
+    CLOCK("loading models", began)
+    began = time.time()
+    lufs, lra = re.findall(r"I:\s+(-?[\d.]+) LUFS", e), re.findall(r"LRA:\s+([\d.]+) LU", e)
+    say(f"\n== SOUND ==\nloudness {lufs[-1] if lufs else '?'} LUFS, range {lra[-1] if lra else '?'} LU")
+    tags, before = [], None
+    say("heard (guesses with probability, a line when it changes):")
+    blocks = [x[i:i + 2 * RATE] for i in range(0, len(x), 2 * RATE) if len(x) - i >= RATE // 2]
+    # the models run several parts side by side, one core each. That is faster than many cores on one part.
+    with ThreadPoolExecutor(THREADS) as pool:
+        for i, (part, found) in enumerate(zip(blocks, pool.map(ears.tags, blocks))):
+            top = [t for t in found or [] if t.prob > .2][:3]
+            tags.append(", ".join(t.name for t in top))
+            if {t.name for t in top} != before:
+                say(f"[{clock(t0 + 2 * i)}] {db(part):4.0f} dB  " + (", ".join(f"{t.name} {t.prob:.2f}" for t in top) or "-"))
+            before = {t.name for t in top}
+        jumps = loud_jumps(x, t0)
+        say("sudden louder moments:", " ".join(f"{clock(t)}(+{r:.0f}dB)" for t, r in jumps) or "none")
+        CLOCK("naming sounds", began)
+        began = time.time()
+        said, doubts, timed = [], [], []
+        say(f"\n== SPEECH == ({'accurate' if ears.turbo else 'light'} model)")
+
+        def rough(ab):
+            part = x[ab[0]:ab[1]]
+            # music without a voice makes speech models invent words
+            return ears.light(part) if ears.voice(part) else None
+
+        parts = speech_parts(x)
+        for (a, b), heard in zip(parts, pool.map(rough, parts)):
+            if not heard:
+                continue
+            text, lang, words = heard
+            if ears.turbo:
+                light = text
+                text, words = ears.exact(x[a:b], words)
+                short = len(re.sub(r"\W", "", text)) < .6 * len(re.sub(r"\W", "", light))  # it may have dropped a sentence
+                if not ears.other and (short or numbers(light) != numbers(text)):
+                    doubts.append((t0 + a / RATE, text, light))
+            if not re.search(r"\w", text):
+                continue
+            said.append((t0 + a / RATE, t0 + b / RATE, text))
+            timed.extend((t0 + a / RATE + t, q) for t, q in words)
+            say(f"[{clock(said[-1][0])}-{clock(said[-1][1])}] {text}")
     if not said:
         say("no speech found")
     if ears.failed:
@@ -508,22 +647,18 @@ def listen(cut, t0, o, say):
         say("\n== CHECK THESE NUMBERS == the two models heard different numbers, or one wrote down much less. Compare with the picture before quoting.")
         for t, a, b in doubts:
             say(f"[{clock(t)}] {a}  |  other: {b}")
+    CLOCK("writing down speech", began)
     return {"x": x, "tags": tags, "jumps": jumps, "words": timed, "said": said}
 
 
 # ---------------------------------------------------------------- hook
 
-def hook(src, t0, t1, cuts, heard, o, out, say):
+def hook(t0, t1, cuts, names, heard, o, say):
     n = min(o.hook, t1 - t0, 30)
     rows = int(np.ceil(n * 2 - 1e-6))
     say(f"\n== HOOK == first {n:.1f} s, every half second")
-    if cuts is not None:
-        got = grab(src, [t0 + i / 2 for i in range(rows)], out / "hook", o.res)
-        for f in out.glob("hook*.jpg"):
-            f.unlink()
-        if got:
-            names = contact([f for _, f in got], [f"#{int(f.stem)} {clock(t)}" for t, f in got], out / "hook", cell_for(got[0][1], 300))
-            say(f"pictures: {', '.join(names)}, single frames in hook/")
+    if names:
+        say(f"pictures: {', '.join(names)}, single frames in hook/")
     words = heard["words"] if heard else []
     first = words[0][0] - t0 if words and words[0][0] < t0 + n else None
     inside = [w for t, w in words if t < t0 + n]
@@ -572,8 +707,12 @@ def main():
         sys.exit(f"no such file: {o.source}")
     out.mkdir(parents=True, exist_ok=True)
     (out / MARK).touch()
+    CLOCK("starting", BEGAN)
+    began = time.time()
     src = youtube(o.source, o, out) if remote else Path(o.source).resolve()
-    dur, size, fps, sound = probe(src)
+    if remote:
+        CLOCK("downloading", began)
+    dur, size, fps, sound, stream = probe(src)
     t0, t1 = seconds(o.start), min(seconds(o.end), dur) if o.end else dur
     if t1 - t0 < .5:
         sys.exit(f"the part must be at least half a second long and inside the video, which lasts {clock(dur)}")
@@ -581,10 +720,17 @@ def main():
     say(f"== FILE ==\nlength {clock(dur)}, " + (f"{size[0]}x{size[1]}, {fps:g} fps, " if size else "no picture, ") +
         f"{src.stat().st_size / 1e6:.1f} MB. Looked at {clock(t0)} to {clock(t1)}.")
     cut = ["-ss", t0, "-t", t1 - t0, "-i", src]
-    cuts = look(src, cut, t0, t1, o, out, say) if size and not o.audio else None
-    heard = listen(cut, t0, o, say) if sound else say("\n== SOUND ==\nthis file has no sound track")
+    later = []  # the sound is worked on while the picture is read, and printed after it
+    with ThreadPoolExecutor(1) as side:
+        job = side.submit(listen, cut, t0, o, lambda *p: later.append(p)) if sound and THREADS > 1 else None
+        cuts, names = look(src, cut, stream, t0, t1, o, out, say) if size and not o.audio else (None, [])
+        heard = job.result() if job else listen(cut, t0, o, say) if sound else say("\n== SOUND ==\nthis file has no sound track")
+    for line in later:
+        say(*line)
     if o.hook:
-        hook(src, t0, t1, cuts, heard, o, out, say)
+        hook(t0, t1, cuts, names, heard, o, say)
+    say(f"\n== TIME ==\n{time.time() - BEGAN:.0f} s for {t1 - t0:.0f} s of video, {CORES:g} of {os.cpu_count()} cores usable" +
+        (", picture and sound side by side: " if job else ": ") + ", ".join(f"{k} {v:.1f}" for k, v in CLOCK.took.items()))
     say(f"\nWhen finished: python3 {shlex.quote(sys.argv[0])} --clean {shlex.quote(str(out))}")
 
 

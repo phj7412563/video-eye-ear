@@ -39,11 +39,22 @@ The first run takes about a minute to set up. In an agent whose machine is repla
 |---|---|---|
 | Download | about 190 MB of models, plus Python packages | 560 MB more |
 | Disk | about 550 MB in all | about 1.6 GB in all |
-| Speed on 4 cores | 10 min 40 s of video in 76 s | 3 min of sound in 69 s |
-
-These speeds are from Claude Duet's machine. Other machines can be much slower: Muse reported 81 seconds for an 88-second video, so allow about as long as the video itself.
 
 Python 3.9+ with pip, and network access to `pypi.org`, `files.pythonhosted.org`, `github.com` and `release-assets.githubusercontent.com`. If ffmpeg is missing it is installed for you, without root.
+
+## How long it takes
+
+An 88-second video with speech, cuts, frames, sound and the hook table, measured on Claude Duet's machine with fewer cores allowed each time:
+
+| Cores it may use | 720p (the size taken from YouTube) | 1080p |
+|---|---|---|
+| 4 | 7 s | 10 s |
+| 2 | 10 s | 16 s |
+| 1 | 18 s | 29 s |
+
+A 1080p video of 10 min 40 s took 59 s on 4 cores and 172 s on 1 core. Accurate mode took 32 s on 4 cores and 95 s on 1 core for the 88-second video in 720p. Setting up (about a minute, once per machine) and downloading come on top.
+
+Every report ends with a `== TIME ==` line: how many cores the machine allowed and how long each step took. If it is slow for you, that line shows why.
 
 ## YouTube links
 
@@ -53,27 +64,27 @@ For links you also need Node.js 22+ or deno, and `*.youtube.com`, `*.googlevideo
 
 ## How well does it hear?
 
-Character error against a known script, and numbers heard correctly. Measured on 2026-12-27.
+Character error against a known script, and numbers heard correctly. Measured on 2026-12-27 with two sets of recordings of the same script; the range covers both.
 
 | Test | Light | Accurate |
 |---|---|---|
-| Korean, 40 s, 15 numbers | 5.7%, 15/15 | 0.5%, 15/15 |
-| English, 32 s, 12 numbers | 1.0%, 12/12 | 1.4%, 12/12 |
-| Korean and English mixed, 27 s, 6 numbers | 3.6%, 6/6 | 0.0%, 6/6 |
-| The same three with music underneath | 1.0 to 3.6%, 33/33 | 0.0 to 1.4%, 33/33 |
-| Korean read for 4 min without one pause, over noise, 150 numbers | 18.5%, 132/150 | 6.1%, 140/150 |
+| Korean, 40 s, 15 numbers | 5.2 to 5.7%, 15/15 | 0.5 to 1.0%, 15/15 |
+| English, 32 s, 12 numbers | 1.0 to 2.4%, 11 to 12/12 | 0.0 to 1.4%, 12/12 |
+| Korean and English mixed, 27 s, 6 numbers | 2.4 to 3.6%, 6/6 | 0.0%, 6/6 |
+| The same three with music underneath | 0.3 to 3.6%, 31 to 33/33 | 0.0 to 1.4%, 33/33 |
+| Korean read for 4 min without one pause, over noise, 150 numbers | 15.6 to 18.5%, 132 to 137/150 | 3.3 to 6.1%, 140 to 148/150 |
 | Real voices, Korean, 19 s | 7.9% | 0.0% |
 | Real voices, English, 30 s | 0.8% | 0.3% |
 
 **In a real Korean video with music, the light mode has misheard numbers. When numbers matter, use accurate mode and compare them with the picture.** All the number counts above come from clear synthetic voices.
 
-In the four-minute test accurate mode misheard the same number ten times, and the number check listed all ten.
+In the first four-minute test accurate mode misheard the same number ten times, and the number check listed all ten.
 
 The first five tests use those synthetic voices, so real videos with noise, dialect or several people talking will be worse. Units and spelling that mean the same (250 mm, 250 millimeters) count as equal.
 
-**Tested by us:** Claude Duet's cloud machine (Linux, Python 3.13), including a clean install with no ffmpeg. A YouTube link was tried twice: refused once, and downloaded and analyzed once.
-**Reported by another agent:** Muse ran it twice in its own cloud. The first run found a crash on long narration, a certificate problem and a timeout weakness. With the fixed version it reported that a long narration was written down from start to end, and that a YouTube link was downloaded and analyzed without setting up a certificate. These are Muse's results. We have not run it in Muse ourselves.
-**Not tested yet:** agents other than these two, Python 3.9 to 3.12, Windows, macOS, and languages other than Korean and English.
+**Tested by us:** Claude Duet's cloud machine (Linux, Python 3.13), including a clean install with no ffmpeg. YouTube links were tried three times: refused once, and downloaded and analyzed twice.
+**Reported by another agent:** Muse ran it twice in its own cloud. The first run found a crash on long narration, a certificate problem and a timeout weakness. With the next version it reported that a long narration was written down from start to end, and that a YouTube link was downloaded and analyzed without setting up a certificate. That version took 81 seconds for an 88-second video there. It has since been made faster, and that has not been measured in Muse yet. These are Muse's results. We have not run it in Muse ourselves.
+**Not tested yet:** this faster version in Muse, agents other than these two, Python 3.9 to 3.12, Windows, macOS, and languages other than Korean and English.
 
 ## Limits
 
