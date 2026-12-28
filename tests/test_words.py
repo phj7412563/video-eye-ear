@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Checks how accurate mode treats words that the larger model invents or that people really say twice.
+"""Checks which parts count as speech, and how accurate mode treats words that the larger model invents or that people really say twice.
 
 No model is loaded: made-up answers stand in for both speech models. Run prepare.py first.
 """
@@ -37,6 +37,16 @@ ALONE = {  # text: one round of it
 }
 
 
+WORDY = {  # (light model, seconds): is it speech even if loud music hides the voice from the sound model?
+    ("골동품으로 분류합니다.", 2.4): True, ("29세에 말레라.", 2.3): True,
+    ("강 전반에 퇴적물을 퍼뜨리는 계절 홍수가 그쳤습니다.", 4.4): True,
+    ("The river spreads sediment over the plain.", 3.0): True,
+    (".", 3.0): False, ("그.", 1.0): False, ("The.", 5.0): False, ("Thank you.", 1.1): False,  # heard in noise
+    ("哎我我不我。", 1.8): False, ("うん聞こえ。", 1.1): False, ("嗯うん嗯うん。", 1.5): False,  # a dog, a baby
+    ("がれてだったろ。", 8.7): False,  # a trumpet
+}
+
+
 def report():
     """The whole way from a sound file to the report, with stand-ins for the models."""
     class Ears:
@@ -49,25 +59,27 @@ def report():
             return []
 
         def voice(self, x):
-            return True
+            return len(x) != 2 * watch.RATE  # the third part: loud music hides the voice. The fourth: music alone
 
         def light(self, x):
+            if np.abs(x).max() < .01:
+                return "The.", "en", [(.1, "The.")]
             return "배관은 3만 미터입니다.", "ko", [(.1, "배관은")]
 
         def exact(self, x, words, light):
             self.n += 1
-            return [("배관은 3만 미터입니다.", [(.1, "배관은")], ""), ("", [], BYE)][self.n]
+            return [("배관은 3만 미터입니다.", [(.1, "배관은")], ""), ("", [], BYE), ("배관은 3만 미터입니다.", [(.1, "배관은")], "")][self.n]
 
     watch.Ears, watch.FFMPEG = Ears, watch.P.ffmpeg()
-    watch.speech_parts = lambda x: [(0, watch.RATE), (watch.RATE, 2 * watch.RATE)]
+    watch.speech_parts = lambda x: [(k * watch.RATE, n * watch.RATE) for k, n in ((0, 1), (1, 2), (2, 4), (4, 6))]
     lines = []
     with tempfile.TemporaryDirectory() as d:
         f = str(Path(d) / "tone.wav")
-        subprocess.run([watch.FFMPEG, "-v", "error", "-f", "lavfi", "-i", "sine=f=440:d=2", f], check=True)
+        subprocess.run([watch.FFMPEG, "-v", "error", "-f", "lavfi", "-i", "sine=f=440:d=4,apad=whole_dur=6", f], check=True)
         heard = watch.listen(["-i", f], 0, argparse.Namespace(), lambda *p: lines.append(" ".join(map(str, p))))
     text = "\n".join(lines)
     speech, _, left = text.partition("== LEFT OUT ==")
-    return len(heard["said"]) == 1 and "3만" in speech and BYE not in speech and BYE in left and "CHECK THESE" not in text
+    return [a for a, b, t in heard["said"]] == [0, 2] and "3만" in speech and BYE not in speech and BYE in left and "CHECK THESE" not in text
 
 
 def main():
@@ -89,9 +101,13 @@ def main():
         ok = watch.unloop(text) == once
         bad += not ok
         print("ok  " if ok else "FAIL", repr(text), "" if ok else f"got {watch.unloop(text)!r}")
+    for (text, seconds), speech in WORDY.items():
+        ok = watch.wordy(text, seconds) == speech
+        bad += not ok
+        print("ok  " if ok else "FAIL", "speech" if speech else "no speech", repr(text))
     ok = report()
     bad += not ok
-    print("ok  " if ok else "FAIL", "left-out words are listed apart in the report")
+    print("ok  " if ok else "FAIL", "the report keeps speech under loud music and lists left-out words apart")
     print("all passed" if not bad else f"{bad} failed")
     return bad > 0
 

@@ -582,6 +582,13 @@ def letters(text):
     return re.sub(r"[\W_]", "", text)
 
 
+def wordy(text, seconds):
+    """Enough different words for the time to be real speech. In noise and music the light model writes a word or two at most."""
+    ab = "\u3040-\u30ff\u3400-\u9fff\uac00-\ud7a3"
+    marks = set(re.findall(rf"[{ab}\d]|[^\W\d_{ab}]+", text.lower()))
+    return sum(1 if re.match(rf"[{ab}\d]", m) else 2 for m in marks) >= max(6, 2 * seconds)  # a word in letters counts as two syllables
+
+
 def unloop(text):
     """Keep one round of words that go round and round, also when the last round is cut off."""
     at = [i for i, c in enumerate(text) if re.match(r"[^\W_]", c)]
@@ -701,8 +708,9 @@ def listen(cut, t0, o, say):
 
         def rough(ab):
             part = x[ab[0]:ab[1]]
-            # music without a voice makes speech models invent words
-            return ears.light(part) if ears.voice(part) else None
+            heard = ears.light(part)
+            # Music without a voice makes speech models invent words. But loud music also hides a voice from the sound model.
+            return heard if wordy(heard[0], len(part) / RATE) or ears.voice(part) else None
 
         parts = speech_parts(x)
         for (a, b), heard in zip(parts, pool.map(rough, parts)):

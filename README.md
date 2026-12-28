@@ -75,12 +75,14 @@ Character error against a known script, and numbers heard correctly. Measured on
 | Korean read for 4 min without one pause, over noise, 150 numbers | 15.6 to 18.5%, 132 to 137/150 | 3.3 to 6.1%, 140 to 148/150 |
 | Real voices, Korean, 19 s | 7.9% | 0.0% |
 | Real voices, English, 30 s | 0.8% | 0.3% |
-| Real voices, Korean, 289 recordings of read sentences, 113 numbers (2026-12-28) | 6.4 to 6.8%, 93/113 | 3.9 to 4.3%, 109/113 |
-| Real voices, Korean, 140 recordings with fairly loud music, 121 numbers (2026-12-28) | 11.8 to 15.2%, 85/121 | 11.4 to 11.6%, 114/121 |
+| Real voices, Korean, 289 recordings of read sentences, 113 numbers (2026-12-28) | 6.1 to 6.4%, 93/113 | 3.7 to 4.0%, 109/113 |
+| Real voices, Korean, 140 recordings with fairly loud music, 121 numbers (2026-12-28) | 8.3 to 10.2%, 88/121 | 6.1 to 8.1%, 119/121 |
 
 **In a real Korean video with music, the light mode has misheard numbers. When numbers matter, use accurate mode and compare them with the picture.** The number counts in the first five rows come from clear synthetic voices.
 
 **Invented words.** The larger speech model sometimes repeats the end of a sentence or writes a goodbye that nobody said. Since 2026-12-28 accurate mode checks its text against the light model: a suspicious part is heard again, repeats are taken out, and words written where no speech was heard are listed apart under `== LEFT OUT ==`. Of 587 recordings, 15 got better, one got worse by a single letter, one changed without getting better, and the rest stayed the same. Sentences that people really say ("See you in the next video", or the same sentence three times) came through in 85 of 99 synthetic recordings, against 67 before. Real words can still be lost next to invented ones.
+
+**Speech under loud music.** A part is written down only when a voice is noticed, because speech models invent words in music. Loud music used to hide the voice, and whole sentences were skipped. Now a part also counts as speech when the light model hears enough different words for its length. In the 140 recordings with music, missing letters in accurate mode went from 5.6 to 7.6% down to 1.7 to 2.0%. In accurate mode 33 of 703 recordings got better and none got worse, and 423 new pieces of music and noise without speech gave no new invented words. When the music is as loud as the voice, or louder, 15 to 31% of the letters are still missing.
 
 In the first four-minute test accurate mode misheard the same number ten times, and the number check listed all ten.
 
@@ -90,13 +92,13 @@ The first five tests use those synthetic voices, so real videos with noise, dial
 **Reported by another agent:** Muse ran it in its own cloud, version by version. Its runs found a crash on long narration, a certificate problem, a timeout weakness and a stop on videos without cuts, all fixed since. With the version before this one it reported that an 88-second video without cuts was analyzed to the end in 20.2 seconds, where an earlier version took 81.2 seconds (download and setup not counted), and that the transcript quality was the same as before. An earlier version also downloaded and analyzed a YouTube link there without setting up a certificate. Muse used its own ffmpeg 9.1, not the 9.0 that this skill installs; 9.0 was tested by us. These are Muse's results. We have not run it in Muse ourselves.
 **Not tested yet:** agents other than these two, Python 3.9 to 3.12, Windows, macOS, and languages other than Korean and English (only one short synthetic clip each in Spanish and German).
 
-`tests/test_edges.py` runs the videos that broke it before: no cuts, one cut, under a second, shorter than the hook, and parts with almost no frames. `tests/test_words.py` checks the handling of invented and truly repeated words.
+`tests/test_edges.py` runs the videos that broke it before: no cuts, one cut, under a second, shorter than the hook, and parts with almost no frames. `tests/test_words.py` checks the handling of invented words, truly repeated words and speech under loud music.
 
 ## Limits
 
 - The light model spaces Korean oddly. Use accurate mode for exact quotes.
 - Sound names are guesses.
-- Parts where no voice is noticed are skipped. Under loud music that can drop real words, in both modes.
+- Parts where no voice is noticed are skipped. Single short answers ("Yes.") and speech under music as loud as the voice can still be missed, in both modes.
 - It looks at still frames, so very fast motion can be missed.
 - It does not tell speakers apart.
 
