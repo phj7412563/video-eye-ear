@@ -70,6 +70,8 @@ Put `OUT_FOLDER` in temporary space, one new folder per video.
 - When music is as loud as the voice, some words can still be missing from the transcript, in both modes. If lips move or captions show with no speech written there, say so instead of saying that nobody speaks.
 - A `NOTE:` about the sound model means sound names are missing for some parts. The speech is still complete. Say so if sound was asked about.
 - A `NOTE:` that one pass failed means a slower way was used and the report is still complete, unless it says that cuts may be incomplete. Tell the user only if they ask about speed or cuts, and keep the line for a bug report.
+- A `NOTE:` that colours could not be compared means cuts between equally bright colours may be missing. Look at the pictures before giving a number of cuts.
+- Cuts are found by sudden changes of brightness or colour. Very fast camera movement, a white flash or a light switched on can be counted too, so check the pictures when the exact number matters.
 - Sound names are guesses with a probability. Ignore a strange one that appears once. Do not judge musical quality from them.
 - Frames are stills. Fast movement between them can be missed. Say what you could not check.
 

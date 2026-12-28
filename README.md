@@ -58,7 +58,15 @@ An 88-second video with speech, cuts, frames, sound and the hook table, measured
 
 A 1080p video of 10 min 40 s took 59 s on 4 cores and 172 s on 1 core. Accurate mode took 32 s on 4 cores and 95 s on 1 core for the 88-second video in 720p. A part where it seems to invent words is heard a second time, about 3 s more each on 4 cores. In our recordings that was about 1 part in 45. Setting up (about a minute, once per machine) and downloading come on top.
 
+Comparing colours (new on 2026-12-28) adds up to half a second to these times. Each cut found by colour alone takes about 0.15 s more on 4 cores and 0.3 s on 1 core, because its picture is fetched separately.
+
 Every report ends with a `== TIME ==` line: how many cores the machine allowed and how long each step took. If it is slow for you, that line shows why.
+
+## How well does it find cuts?
+
+It used to compare only brightness, so a change from blue to an equally bright red was missed. Since 2026-12-28 it also compares colours with the brightness taken out. A change counts when it happens at once and stays, so coloured flashes, blinking lights, fades and moving graphics are not counted.
+
+We drew 348 short clips that were not used to choose the limits, half of them heavily compressed. Of their 236 cuts, 72 were found before and all 236 now. Moments wrongly counted as cuts stayed at 100, all from the brightness check: very fast camera movement, white flashes and light that changes at once. In 11 other videos, among them a film trailer, street footage and finished shorts, the cuts are the same as before.
 
 ## YouTube links
 
@@ -92,17 +100,18 @@ In the first four-minute test accurate mode misheard the same number ten times, 
 
 The first five tests use those synthetic voices, so real videos with noise, dialect or several people talking will be worse. Units and spelling that mean the same (250 mm, 250 millimeters) count as equal.
 
-**Tested by us:** Claude Duet's cloud machine (Linux, Python 3.13), including a clean install with no ffmpeg, and ffmpeg 4.2, 4.4, 5.0, 6.1, 7.0 and 9.0. YouTube links were tried three times: refused once, and downloaded and analyzed twice.
-**Reported by another agent:** Muse ran it in its own cloud, version by version. Its runs found a crash on long narration, a certificate problem, a timeout weakness and a stop on videos without cuts, all fixed since. With the version before this one it reported that an 88-second video without cuts was analyzed to the end in 20.2 seconds, where an earlier version took 81.2 seconds (download and setup not counted), and that the transcript quality was the same as before. An earlier version also downloaded and analyzed a YouTube link there without setting up a certificate. Muse used its own ffmpeg 9.1, not the 9.0 that this skill installs; 9.0 was tested by us. These are Muse's results. We have not run it in Muse ourselves.
+**Tested by us:** Claude Duet's cloud machine (Linux, Python 3.13), including a clean install with no ffmpeg, and ffmpeg 4.2, 6.1, 7.0 and 9.0 (4.4 and 5.0 only with the version of 2026-12-27). YouTube links were tried three times: refused once, and downloaded and analyzed twice.
+**Reported by another agent:** Muse ran it in its own cloud, version by version. Its runs found a crash on long narration, a certificate problem, a timeout weakness and a stop on videos without cuts, all fixed since. With the version of 2026-12-27 it reported that an 88-second video without cuts was analyzed to the end in 20.2 seconds, where an earlier version took 81.2 seconds (download and setup not counted), and that the transcript quality was the same as before. An earlier version also downloaded and analyzed a YouTube link there without setting up a certificate. Muse used its own ffmpeg 9.1, not the 9.0 that this skill installs; 9.0 was tested by us. These are Muse's results. We have not run it in Muse ourselves.
 **Not tested yet:** agents other than these two, Python 3.9 to 3.12, Windows, macOS, and languages other than Korean and English (only one short synthetic clip each in Spanish and German).
 
-`tests/test_edges.py` runs the videos that broke it before: no cuts, one cut, under a second, shorter than the hook, and parts with almost no frames. `tests/test_words.py` checks the handling of invented words, truly repeated words and speech under loud music.
+`tests/test_edges.py` runs the videos that broke it before: no cuts, one cut, under a second, shorter than the hook, parts with almost no frames, and changes between equally bright colours. `tests/test_words.py` checks the handling of invented words, truly repeated words and speech under loud music.
 
 ## Limits
 
 - The light model spaces Korean oddly. Use accurate mode for exact quotes.
 - Sound names are guesses.
 - Parts where no voice is noticed are skipped. Single short answers ("Yes.") and speech under music as loud as the voice can still be missed, in both modes.
+- Very fast camera movement, a white flash or a light switched on can be counted as a cut. With ffmpeg older than 4.4 coloured flashes can be, too.
 - It looks at still frames, so very fast motion can be missed.
 - It does not tell speakers apart.
 

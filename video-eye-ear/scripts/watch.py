@@ -339,16 +339,16 @@ def collect(src, times, seen, folder, res):
     return got
 
 
-def survey_slowly(cut, t0, out, reason, say):
+def survey_slowly(cut, stream, t0, out, reason, say):
     """Used when the single pass fails: the cuts from a plain pass, and later a jump to every frame."""
     for name in ("frames", "hook"):
         shutil.rmtree(out / name, ignore_errors=True)
-    r = ff(*cut, "-an", "-vf", "scale=320:-2:flags=area,select='gt(scene,0.25)',showinfo", "-f", "null", "-",
-           check=False, text=True, errors="replace")
+    graph, tiny = cut_finder(f"[{stream}]", "showinfo", out)
+    r = ff("-y", *cut, "-filter_complex", graph, *tiny, check=False, text=True, errors="replace")
     say("\nNOTE: reading the picture in one pass failed, so a slower way was used. " +
         ("Nothing is missing because of it." if not r.returncode else "Finding cuts failed too: the cuts below may be incomplete. " + why(r)) +
         f" Cause: ffmpeg {reason}")
-    return thin([t0 + float(t) for t in re.findall(r"pts_time:\s*(-?[\d.]+)", r.stderr)]), {"frames": {}, "hook": {}}
+    return cuts_found(r, "showinfo", t0, out, say), {"frames": {}, "hook": {}}
 
 
 def thin(times):
@@ -358,6 +358,64 @@ def thin(times):
         if not cuts or t - cuts[-1] > .2:
             cuts.append(t)
     return cuts
+
+
+TINY = 16  # pixels on each side
+
+
+def cut_finder(source, note, out):
+    """Filters that note jumps in brightness (`note` in the log), and the time and a tiny colour copy of every
+    picture. Returns them with the options that write the copies.
+
+    ffmpeg compares only the brightness of ordinary video, so blue to a red just as bright is no change to it.
+    """
+    return (f"{source}scale=320:-2:flags=area,split[l][c];[l]select='gt(scene,0.25)',{note},nullsink;"  # a video without cuts sends nothing here
+            f"[c]scale={TINY}:{TINY}:flags=area,format=rgb24,metadata=mode=add:key=a:value=1,metadata=mode=print:file=-[tiny]",
+            ["-map", "[tiny]", *as_is(), "-f", "rawvideo", out / "tiny.rgb"])
+
+
+def cuts_found(r, note, t0, out, say):
+    """Jumps in brightness, and jumps in colour alone."""
+    cuts = thin([t0 + float(t) for t in re.findall(rf"{note}[^\n]*pts_time:\s*(-?[\d.]+)", r.stderr)])
+    at = np.array([t0 + float(t) for t in re.findall(r"pts_time:\s*(-?[\d.]+)", r.stdout)])
+    file = out / "tiny.rgb"
+    tiny = np.fromfile(file, np.uint8) if file.is_file() else np.empty(0, np.uint8)
+    file.unlink(missing_ok=True)
+    if not len(at) or len(tiny) != len(at) * TINY * TINY * 3:
+        say("NOTE: colours could not be compared, so cuts between colours of the same brightness may be missing.")
+        return cuts
+    return sorted(cuts + thin([t for t in colour_jumps(at, tiny.reshape(len(at), -1, 3)) if all(abs(t - c) > .2 for c in cuts)]))
+
+
+def colour_jumps(at, tiny, near=.2, least=12):
+    """Moments when the colours, with brightness taken out, become others at once and stay so.
+
+    A flash comes back within `near` seconds, and fast movement changes the picture before or after as well.
+    Of 417 made-up cuts that brightness missed, the smallest jump was 16. Of 25 other moments that passed the rest, the largest was 9.
+    """
+    def colours(x):
+        return x.astype(np.float32) @ np.array([[-.169, .5], [-.331, -.419], [.5, -.081]], np.float32)
+
+    out = []
+    for k in range(0, len(at), 1000):  # a long video does not fit in memory as decimals
+        jumps = np.abs(np.diff(colours(tiny[max(0, k - 1):k + 1000]), axis=0)).mean((1, 2))
+        for i in np.flatnonzero(jumps > least) + max(1, k):
+            a, b = np.searchsorted(at, [at[i] - near - 1e-6, at[i] + near - 1e-6])
+            before, after = colours(tiny[a:i]), colours(tiny[i:b])
+            if not len(before):
+                continue
+            jump = np.abs(after[0] - before[-1]).mean()
+            apart = min(np.abs(after - x).mean((1, 2)).min() for x in before)
+            moving = max(np.abs(np.diff(x, axis=0)).mean((1, 2)).max(initial=0) for x in (before, after))
+            if min(apart, jump - moving) >= jump / 2:
+                out.append(float(at[i]))
+    return out
+
+
+def as_is():
+    """Write every picture once, whatever its length. ffmpeg before 5.1 has another name for this."""
+    v = re.match(r"n?(\d+)\.(\d+)", ffmpeg_version())
+    return ["-vsync", "0"] if v and (int(v[1]), int(v[2])) < (5, 1) else ["-fps_mode", "passthrough"]
 
 
 def survey(cut, stream, t0, gap, hook_s, out, res, say):
@@ -373,26 +431,22 @@ def survey(cut, stream, t0, gap, hook_s, out, res, say):
     if hook_s:
         # the first frame is always kept: newer ffmpeg stops with an error when an output gets no frame at all
         want["hook"] = f"if(eq(n,0)+lt(t,{hook_s})*gte(t,ld(0)/2),st(0,floor(t*2)+1);1,0)"
-    # write every kept frame once, whatever its length. ffmpeg before 5.1 has another name for this
-    v = re.match(r"n?(\d+)\.(\d+)", ffmpeg_version())
-    as_is = ["-vsync", "0"] if v and (int(v[1]), int(v[2])) < (5, 1) else ["-fps_mode", "passthrough"]
-    n = len(want)
-    graph = [f"[{stream}]split={n + 1}[a]" + "".join(f"[b{i}]" for i in range(n)),
-             "[a]scale=320:-2:flags=area,select='gt(scene,0.25)',showinfo@cut,nullsink"]  # a video without cuts sends nothing here
-    outs = []
+    n, once = len(want), as_is()
+    finder, outs = cut_finder("[a]", "showinfo@cut", out)
+    graph = [f"[{stream}]split={n + 1}[a]" + "".join(f"[b{i}]" for i in range(n)), finder]
     for i, (name, rule) in enumerate(want.items()):
         shutil.rmtree(out / name, ignore_errors=True)
         (out / name).mkdir()
         graph.append(f"[b{i}]select='{rule}',showinfo@{name},split[p{i}][q{i}];"
                      f"[p{i}]{frame_scale(res)}[f{i}];[q{i}]{SMALL}[g{i}]")
-        outs += ["-map", f"[f{i}]", *as_is, "-q:v", 3, out / name / "s%05d.jpg",
-                 "-map", f"[g{i}]", *as_is, "-f", "image2pipe", "-c:v", "ppm", out / name / "small.ppm"]
+        outs += ["-map", f"[f{i}]", *once, "-q:v", 3, out / name / "s%05d.jpg",
+                 "-map", f"[g{i}]", *once, "-f", "image2pipe", "-c:v", "ppm", out / name / "small.ppm"]
     r = ff("-y", "-threads", THREADS, "-filter_complex_threads", THREADS, *cut, "-filter_complex", ";".join(graph), *outs,
            check=False, text=True, errors="replace")
     if r.returncode:
-        return survey_slowly(cut, t0, out, why(r), say)
+        return survey_slowly(cut, stream, t0, out, why(r), say)
     e = r.stderr
-    at = {k: [t0 + float(t) for t in re.findall(rf"showinfo@{k} @[^\n]*pts_time:\s*(-?[\d.]+)", e)] for k in ("cut", *want)}
+    at = {k: [t0 + float(t) for t in re.findall(rf"showinfo@{k} @[^\n]*pts_time:\s*(-?[\d.]+)", e)] for k in want}
     seen = {}
     for name in want:
         small = pictures((out / name / "small.ppm").read_bytes())
@@ -400,7 +454,7 @@ def survey(cut, stream, t0, gap, hook_s, out, res, say):
         files = sorted((out / name).glob("s*.jpg"))
         # never guess which picture belongs to which time. Without a match, collect() jumps to each time
         seen[name] = {t: (f, p) for t, f, p in zip(at[name], files, small)} if len(at[name]) == len(files) == len(small) else {}
-    return thin(at["cut"]), seen
+    return cuts_found(r, "showinfo@cut", t0, out, say), seen
 
 
 def pick_times(cuts, t0, t1, gap, most):
