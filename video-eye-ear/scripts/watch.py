@@ -522,15 +522,47 @@ class Ears:
                 words[-1][1] += tok
         return r.text.strip(), lang, [(t, w) for t, w in words if w]
 
-    def exact(self, x, timed):
-        """Text from the larger model, timed by matching its letters to the light model's."""
+    def run_turbo(self, x, silence=0):
         s = self.turbo.create_stream()
         s.set_option("max_tokens_per_second", "15")  # the default cuts Korean sentences short
+        s.set_option("max_context_tokens", str(max(1, int(15 * len(x) / RATE))))  # added silence allows no more words
         if len(self.langs) > 1:
             s.set_option("language_candidates", ",".join(self.langs))
-        s.accept_waveform(RATE, x)
+        s.accept_waveform(RATE, np.concatenate([x, np.zeros(silence, np.float32)]) if silence else x)
         self.turbo.decode_stream(s)
-        text = re.sub(r"(.{6,}?)(\s*\1)+", r"\1", s.result.text.strip())
+        return s.result.text.strip()
+
+    def exact(self, x, timed, light):
+        """Text from the larger model, timed by matching its letters to the light model's.
+
+        With little silence after the words the larger model can miss the end. Then it repeats the last
+        sentence or adds one. Giving it 30 s every time takes twice as long and loses other sentences,
+        so only a part that got too many words is heard again that way.
+        Returns the text, the timed words, and words that were left out because they are probably invented.
+        """
+        text, left = self.run_turbo(x), ""
+        if not self.other and len(letters(light)) < 2 and len(letters(text)) > 3:
+            return "", [], text  # no word was heard here. In silence and music the larger model invents some
+
+        def like(t):
+            return difflib.SequenceMatcher(None, letters(t).lower(), letters(light).lower(), autojunk=False).ratio()
+
+        def much(t):
+            once = unloop(t)
+            if self.other:  # the light model does not know this language, so only a loop can be seen
+                return once != t
+            # words really said twice are in both texts, so taking them out makes the texts less alike
+            return len(letters(t)) > 1.35 * len(letters(light)) + 3 or (once != t and like(once) > like(t))
+
+        if much(text):
+            first, once = text, unloop(text)
+            second = self.run_turbo(x, max(0, int(29.4 * RATE) - len(x))) or text
+            if much(second):
+                second = unloop(second)
+            # the second try can lose words that were right the first time, so take the one closer to the light model
+            text = once if not self.other and like(once) > like(second) else second
+            if much(once) and letters(first) != letters(text):
+                left = first  # more than a repeat was added, so show it
         a = [(c.lower(), i) for i, w in enumerate(text.split()) for c in w]
         b = [(c.lower(), t) for t, w in timed for c in w]
         known = {}
@@ -543,7 +575,24 @@ class Ears:
         for w in text.split():
             words.append((float(np.interp(pos, xs, ys)), w))
             pos += len(w)
-        return text, words
+        return text, words, left
+
+
+def letters(text):
+    return re.sub(r"[\W_]", "", text)
+
+
+def unloop(text):
+    """Keep one round of words that go round and round, also when the last round is cut off."""
+    at = [i for i, c in enumerate(text) if re.match(r"[^\W_]", c)]
+    s = "".join(text[i].lower() for i in at)
+    heads = [k for k, i in enumerate(at) if not i or text[i - 1].isspace()]  # a round starts with a word
+    for k in heads:
+        for k2 in heads:
+            again = len(s) - k2  # letters after the first round
+            if k2 > k and again >= max(6, (k2 - k) / 2) and s[k2:] == s[k:k + again]:
+                return text[:at[k2]].strip()
+    return re.sub(r"(.{6,}?)(\s*\1)+", r"\1", text)
 
 
 SPELLED = {w: str(i) for i, w in enumerate("zero one two three four five six seven eight nine ten eleven twelve".split())}
@@ -647,7 +696,7 @@ def listen(cut, t0, o, say):
         say("sudden louder moments:", " ".join(f"{clock(t)}(+{r:.0f}dB)" for t, r in jumps) or "none")
         CLOCK("naming sounds", began)
         began = time.time()
-        said, doubts, timed = [], [], []
+        said, doubts, timed, invented = [], [], [], []
         say(f"\n== SPEECH == ({'accurate' if ears.turbo else 'light'} model)")
 
         def rough(ab):
@@ -662,7 +711,11 @@ def listen(cut, t0, o, say):
             text, lang, words = heard
             if ears.turbo:
                 light = text
-                text, words = ears.exact(x[a:b], words)
+                text, words, left = ears.exact(x[a:b], words, light)
+                if left:
+                    invented.append((t0 + a / RATE, left))
+                    if not text:
+                        continue
                 short = len(re.sub(r"\W", "", text)) < .6 * len(re.sub(r"\W", "", light))  # it may have dropped a sentence
                 if not ears.other and (short or numbers(light) != numbers(text)):
                     doubts.append((t0 + a / RATE, text, light))
@@ -679,6 +732,10 @@ def listen(cut, t0, o, say):
         say("\n== CHECK THESE NUMBERS == the two models heard different numbers, or one wrote down much less. Compare with the picture before quoting.")
         for t, a, b in doubts:
             say(f"[{clock(t)}] {a}  |  other: {b}")
+    if invented:
+        say("\n== LEFT OUT == only the larger model wrote these words, and not again on a second try or not where the light model heard speech. Probably invented.")
+        for t, w in invented:
+            say(f"[{clock(t)}] {w[:160]}")
     CLOCK("writing down speech", began)
     return {"x": x, "tags": tags, "jumps": jumps, "words": timed, "said": said}
 
