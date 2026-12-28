@@ -6,6 +6,10 @@
 
 Send a video from your phone. The agent finds the cuts, looks at the key moments, writes down what is said, hears the music and effects, and shows you how the first ten seconds work.
 
+<p align="center">
+  <img src="docs/hook-demo-en.gif" width="560" alt="A demo short about coffee plays while a table fills in, one line for every half second: the words spoken, the loudness, the sounds and the cuts. First word at 0.1 s, 2.8 words per second, 2 cuts in the first 3 s.">
+</p>
+
 ## What it does
 
 - **Speech without a key.** Korean, English and both mixed in one video. Nothing is sent to a speech service.
